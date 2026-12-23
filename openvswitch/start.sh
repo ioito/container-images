@@ -61,20 +61,32 @@ log_rotate() {
 	local name="$1"
 	local f="$OVN_LOG_DIR/$name.log"
 	local base="$OVN_LOG_DIR/$name"
-	local size i
+	local size i next
 
 	while true; do
 		sleep "$OVN_LOG_CHECK_INTERVAL"
 		size=$(stat -c %s "$f" 2>/dev/null) || continue
 		[ "$size" -ge "$OVN_LOG_MAX_SIZE" ] || continue
 
+		# shift old generations .N(.gz) -> .N+1(.gz), drop the oldest.
+		# Rotated files are gzip-compressed right away, so the .gz form
+		# must be matched too, otherwise every rotation overwrites .1.gz
+		# and OVN_LOG_KEEP collapses to a single generation.  Bare names
+		# only occur when a host logrotate co-exists with this loop.
 		i=$OVN_LOG_KEEP
 		while [ "$i" -ge 1 ]; do
-			if [ -f "$base.log.$i" ]; then
+			next=$((i + 1))
+			if [ -f "$base.log.$i.gz" ]; then
+				if [ "$i" -eq "$OVN_LOG_KEEP" ]; then
+					rm -f "$base.log.$i.gz"
+				else
+					mv -f "$base.log.$i.gz" "$base.log.$next.gz"
+				fi
+			elif [ -f "$base.log.$i" ]; then
 				if [ "$i" -eq "$OVN_LOG_KEEP" ]; then
 					rm -f "$base.log.$i"
 				else
-					mv -f "$base.log.$i" "$base.log.$((i + 1))"
+					mv -f "$base.log.$i" "$base.log.$next"
 				fi
 			fi
 			i=$((i - 1))
