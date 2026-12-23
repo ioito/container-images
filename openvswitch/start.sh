@@ -25,7 +25,64 @@ log() {
 	while [ ! -s "$f" ]; do
 		sleep 1
 	done
-	tail -f "$f"  | sed -e "s/^/$n: /"
+	# -F (follow by name) so the forwarded stream survives log rotation
+	tail -F "$f"  | sed -e "s/^/$n: /"
+}
+
+# ---------------------------------------------------------------------------
+# Log rotation for /var/log/openvswitch/*.log  (cloudpods-ee#4161)
+#
+# ovn-ctl/ovs-ctl start the daemons with "-vfile:info --log-file=..." and
+# nothing ever rotates them: on a busy node ovn-controller.log grew to 68G
+# and filled the 78G system disk (kubelet eviction cannot reclaim hostPath
+# files, and the ovn-controller pod tolerates the disk-pressure taint).
+#
+# Each start.sh mode owns its own log file(s) and runs a small rotation
+# loop: rename + `ovs-appctl vlog/reopen` (the daemons support it, so no
+# lines are lost and the space is freed immediately), gzip the rotated
+# copy, keep OVN_LOG_KEEP generations.  Ownership matters because the
+# host-ovn-controller / host-ovs-vswitchd / host-ovsdb-server pods share
+# the same hostPath directory: each pod must rotate only what it owns.
+# ---------------------------------------------------------------------------
+OVN_LOG_DIR=/var/log/openvswitch
+OVN_LOG_MAX_SIZE=${OVN_LOG_MAX_SIZE:-$((200 * 1024 * 1024))}
+OVN_LOG_KEEP=${OVN_LOG_KEEP:-7}
+OVN_LOG_CHECK_INTERVAL=${OVN_LOG_CHECK_INTERVAL:-60}
+
+log_reopen() {
+	local ctl
+	for ctl in /var/run/openvswitch/*.ctl; do
+		[ -S "$ctl" ] || continue
+		ovs-appctl -t "$ctl" vlog/reopen >/dev/null 2>&1 || true
+	done
+}
+
+log_rotate() {
+	local name="$1"
+	local f="$OVN_LOG_DIR/$name.log"
+	local base="$OVN_LOG_DIR/$name"
+	local size i
+
+	while true; do
+		sleep "$OVN_LOG_CHECK_INTERVAL"
+		size=$(stat -c %s "$f" 2>/dev/null) || continue
+		[ "$size" -ge "$OVN_LOG_MAX_SIZE" ] || continue
+
+		i=$OVN_LOG_KEEP
+		while [ "$i" -ge 1 ]; do
+			if [ -f "$base.log.$i" ]; then
+				if [ "$i" -eq "$OVN_LOG_KEEP" ]; then
+					rm -f "$base.log.$i"
+				else
+					mv -f "$base.log.$i" "$base.log.$((i + 1))"
+				fi
+			fi
+			i=$((i - 1))
+		done
+		mv -f "$f" "$base.log.1"
+		log_reopen
+		gzip -f "$base.log.1" 2>/dev/null || true
+	done
 }
 
 north() {
@@ -54,6 +111,10 @@ north() {
 	log ovn-northd &
 	log ovsdb-server-nb &
 	log ovsdb-server-sb &
+
+	log_rotate ovn-northd &
+	log_rotate ovsdb-server-nb &
+	log_rotate ovsdb-server-sb &
 
 	while true; do
 		sleep 7
@@ -114,6 +175,7 @@ controller() {
 	ovnctl start_controller
 
 	log ovn-controller &
+	log_rotate ovn-controller &
 
 	while true; do
 		sleep 7
@@ -148,6 +210,7 @@ ovsdb() {
 	ovsctl --no-ovs-vswitchd --no-monitor --system-id=random --db-file=/var/run/openvswitch/conf.db start
 
 	log ovsdb-server &
+	log_rotate ovsdb-server &
 
 	while true; do
 	    sleep 7
@@ -175,6 +238,7 @@ vswitchd() {
 	ovsctl --no-ovsdb-server --no-monitor --system-id=random start
 
 	log ovs-vswitchd &
+	log_rotate ovs-vswitchd &
 
 	while true; do
 	    sleep 7

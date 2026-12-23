@@ -1,5 +1,5 @@
 VER:=2.12.4
-REL:=20260415
+REL:=20261223
 tag:=$(VER)-$(REL)
 
 REGISTRY?=registry.cn-beijing.aliyuncs.com/yunionio
