@@ -38,62 +38,135 @@ log() {
 # files, and the ovn-controller pod tolerates the disk-pressure taint).
 #
 # Each start.sh mode owns its own log file(s) and runs a small rotation
-# loop: rename + `ovs-appctl vlog/reopen` (the daemons support it, so no
-# lines are lost and the space is freed immediately), gzip the rotated
-# copy, keep OVN_LOG_KEEP generations.  Ownership matters because the
-# host-ovn-controller / host-ovs-vswitchd / host-ovsdb-server pods share
-# the same hostPath directory: each pod must rotate only what it owns.
+# loop: rename + `ovs-appctl vlog/reopen` on that daemon only, gzip the
+# rotated copy, keep OVN_LOG_KEEP generations.  Ownership matters because
+# the host-ovn-controller / host-ovs-vswitchd / host-ovsdb-server pods
+# share the same hostPath directory: each pod must rotate only what it owns.
+#
+# gzip needs free space for the compressed copy.  On a disk that is already
+# full, or when the current file is far above the steady-state cap (the 68G
+# incident), the rotated file is dropped after a successful reopen so the
+# space is actually released.
 # ---------------------------------------------------------------------------
 OVN_LOG_DIR=/var/log/openvswitch
+OVN_RUN_DIR=/var/run/openvswitch
 OVN_LOG_MAX_SIZE=${OVN_LOG_MAX_SIZE:-$((200 * 1024 * 1024))}
+OVN_LOG_DROP_SIZE=${OVN_LOG_DROP_SIZE:-$((1024 * 1024 * 1024))}
 OVN_LOG_KEEP=${OVN_LOG_KEEP:-7}
 OVN_LOG_CHECK_INTERVAL=${OVN_LOG_CHECK_INTERVAL:-60}
 
+# Reopen the unixctl socket(s) of one daemon.  Host pods share the rundir,
+# so this must not touch sibling daemons.  north NB/SB use ovn-ctl's
+# --unixctl names (ovnnb_db.ctl / ovnsb_db.ctl); the others are
+# <program>.<pid>.ctl.  Stale pid sockets are ignored: success means at
+# least one matching socket accepted vlog/reopen.
 log_reopen() {
+	local name="$1"
 	local ctl
-	for ctl in /var/run/openvswitch/*.ctl; do
+	local ok=0
+	local patterns
+
+	case "$name" in
+	ovsdb-server-nb)
+		patterns="$OVN_RUN_DIR/ovnnb_db.ctl $OVN_RUN_DIR/ovnnb_db.*.ctl"
+		;;
+	ovsdb-server-sb)
+		patterns="$OVN_RUN_DIR/ovnsb_db.ctl $OVN_RUN_DIR/ovnsb_db.*.ctl"
+		;;
+	*)
+		patterns="$OVN_RUN_DIR/$name.ctl $OVN_RUN_DIR/$name.*.ctl"
+		;;
+	esac
+
+	for ctl in $patterns; do
 		[ -S "$ctl" ] || continue
-		ovs-appctl -t "$ctl" vlog/reopen >/dev/null 2>&1 || true
+		if ovs-appctl -t "$ctl" vlog/reopen >/dev/null 2>&1; then
+			ok=1
+		fi
 	done
+	[ "$ok" -eq 1 ]
+}
+
+# Drop generations numbered above KEEP, including leftovers after KEEP was
+# lowered.  Scan a bounded window so a corrupt KEEP cannot loop forever.
+log_purge_beyond_keep() {
+	local base="$1"
+	local i=$((OVN_LOG_KEEP + 1))
+	local last=$((OVN_LOG_KEEP + 64))
+
+	while [ "$i" -le "$last" ]; do
+		rm -f "$base.log.$i" "$base.log.$i.gz"
+		i=$((i + 1))
+	done
+}
+
+# Shift .N / .N.gz to .N+1 / .N+1.gz.  Both forms are moved when they
+# coexist (host logrotate leaves bare names next to our .gz files).
+log_shift_generations() {
+	local base="$1"
+	local i=$OVN_LOG_KEEP
+	local next
+
+	while [ "$i" -ge 1 ]; do
+		next=$((i + 1))
+		if [ "$i" -eq "$OVN_LOG_KEEP" ]; then
+			rm -f "$base.log.$i" "$base.log.$i.gz"
+		else
+			[ -f "$base.log.$i.gz" ] && mv -f "$base.log.$i.gz" "$base.log.$next.gz"
+			[ -f "$base.log.$i" ] && mv -f "$base.log.$i" "$base.log.$next"
+		fi
+		i=$((i - 1))
+	done
+}
+
+log_rotate_once() {
+	local name="$1"
+	local f="$OVN_LOG_DIR/$name.log"
+	local base="$OVN_LOG_DIR/$name"
+	local rotated="$base.log.1"
+	local size
+
+	log_purge_beyond_keep "$base"
+
+	size=$(stat -c %s "$f" 2>/dev/null) || return 0
+	[ "$size" -ge "$OVN_LOG_MAX_SIZE" ] || return 0
+
+	log_shift_generations "$base"
+
+	if ! mv -f "$f" "$rotated"; then
+		echo "$name: rotate rename $f -> $rotated failed" >&2
+		return 1
+	fi
+
+	if ! log_reopen "$name"; then
+		echo "$name: vlog/reopen failed, restoring $f" >&2
+		if [ ! -e "$f" ]; then
+			mv -f "$rotated" "$f" || true
+		fi
+		return 1
+	fi
+
+	# Far above the steady-state cap: drop instead of gzip so a full disk
+	# can recover without needing extra space for the compressed copy.
+	if [ "$size" -ge "$OVN_LOG_DROP_SIZE" ]; then
+		rm -f "$rotated"
+		return 0
+	fi
+
+	if ! gzip -f "$rotated"; then
+		echo "$name: gzip $rotated failed, removing to free space" >&2
+		rm -f "$rotated" "$rotated.gz"
+	fi
 }
 
 log_rotate() {
 	local name="$1"
-	local f="$OVN_LOG_DIR/$name.log"
-	local base="$OVN_LOG_DIR/$name"
-	local size i next
 
+	# Check immediately so an already oversized file (upgrade / restart)
+	# is rotated without waiting for the first interval.
 	while true; do
+		log_rotate_once "$name"
 		sleep "$OVN_LOG_CHECK_INTERVAL"
-		size=$(stat -c %s "$f" 2>/dev/null) || continue
-		[ "$size" -ge "$OVN_LOG_MAX_SIZE" ] || continue
-
-		# shift old generations .N(.gz) -> .N+1(.gz), drop the oldest.
-		# Rotated files are gzip-compressed right away, so the .gz form
-		# must be matched too, otherwise every rotation overwrites .1.gz
-		# and OVN_LOG_KEEP collapses to a single generation.  Bare names
-		# only occur when a host logrotate co-exists with this loop.
-		i=$OVN_LOG_KEEP
-		while [ "$i" -ge 1 ]; do
-			next=$((i + 1))
-			if [ -f "$base.log.$i.gz" ]; then
-				if [ "$i" -eq "$OVN_LOG_KEEP" ]; then
-					rm -f "$base.log.$i.gz"
-				else
-					mv -f "$base.log.$i.gz" "$base.log.$next.gz"
-				fi
-			elif [ -f "$base.log.$i" ]; then
-				if [ "$i" -eq "$OVN_LOG_KEEP" ]; then
-					rm -f "$base.log.$i"
-				else
-					mv -f "$base.log.$i" "$base.log.$next"
-				fi
-			fi
-			i=$((i - 1))
-		done
-		mv -f "$f" "$base.log.1"
-		log_reopen
-		gzip -f "$base.log.1" 2>/dev/null || true
 	done
 }
 
